@@ -1,0 +1,32 @@
+# Build outputs
+build/
+build_host/
+
+# Reference & upstream repos (local / CI-fetched, never committed)
+references/
+upstream_neosmk/
+TASK.md
+TASK_PIVOT.md
+
+# User ROMs & saves
+*.sfc
+*.smc
+*.srm
+*.state
+*.sav
+*.log
+
+# Compiled Switch / host binaries
+*.nro
+*.nacp
+*.elf
+*.nso
+*.kip
+*.nsp
+
+# IDE / OS junk
+.DS_Store
+.vscode/
+.idea/
+*.o
+*.a

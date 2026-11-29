@@ -1,0 +1,52 @@
+name: Build Super Mario Kart NX
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-switch:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Switch EGL/GLES3 and build tools
+        run: |
+          dkp-pacman -Syu --noconfirm switch-mesa switch-libdrm_nouveau switch-cmake switch-tools switch-pkg-config
+
+      - name: Fetch upstream NeoSMK + snesrecomp core
+        run: |
+          git clone --recursive --depth 1 https://github.com/crusader290/NeoSMK.git upstream_neosmk
+
+      - name: Configure and build smk-nx.nro
+        run: |
+          chmod +x build_switch.sh
+          ./build_switch.sh build
+
+      - name: Verify NRO artifact
+        run: |
+          ls -lh build/smk-nx.nro
+
+      - name: Upload NRO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smk-nx-nro
+          path: build/smk-nx.nro
+
+  test-host:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and run host QoL/config unit tests
+        run: |
+          cmake -S . -B build_host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_host -j"$(nproc)"
+          ctest --test-dir build_host --output-on-failure
