@@ -33,3 +33,4 @@ TASK_PIVOT.md
 boot.log
 TASK*.md
 publish_v020.sh
+fix_and_publish_v020.sh
