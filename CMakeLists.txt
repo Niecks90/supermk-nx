@@ -142,7 +142,8 @@ if(NINTENDO_SWITCH)
     nx_create_nro(smk-nx
         NACP "${CMAKE_BINARY_DIR}/smk-nx.nacp"
         OUTPUT "${CMAKE_BINARY_DIR}/smk-nx.nro"
-    )
+    
+    ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/icon.jpg")
 else()
     add_library(smk_ui_test STATIC
         src/ui/bitmap_font.cpp
