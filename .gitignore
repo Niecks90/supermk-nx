@@ -30,3 +30,6 @@ TASK_PIVOT.md
 .idea/
 *.o
 *.a
+boot.log
+TASK*.md
+publish_v020.sh

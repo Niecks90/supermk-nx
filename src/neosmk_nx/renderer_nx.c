@@ -10,6 +10,7 @@
 #include "gfx/scene3d_internal.h"
 #include "snesrecomp/m7view.h"
 
+#include <switch/arm/counter.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -222,14 +223,23 @@ static struct {
     GLuint tex_spr;
     GLuint tex_ui_ov;
     int    ui_tex_w, ui_tex_h;
+    uint32_t ui_uploaded_gen;
+    const uint8_t *pending_fb;
+    int    pending_w, pending_y, pending_h;
+    bool   pending_dirty;
+    uint64_t last_gl_ns, last_ui_ns;
 } R;
 
 static uint8_t s_spr_px[(256 + 2 * 64) * 4 * 239];
 static int     s_spr_cols = 0, s_spr_lines = 0, s_spr_offset = 0, s_spr_nbands = 0;
 static RendererSpriteBand s_spr_band[4];
-static bool    s_spr_dirty = false, s_spr_drawn = false;
+static bool    s_spr_dirty = false, s_spr_drawn = false, s_spr_depth_test = true;
 static float   s_front_box[4][4];
 static float   s_front_bottom[4];
+
+void renderer_set_any3d(bool any3d) {
+    s_spr_depth_test = any3d;
+}
 
 void renderer_set_sprite_front_box(int band, float x0, float y0, float x1, float y1, float bottom) {
     if (band < 0 || band > 3) return;
@@ -328,11 +338,18 @@ void renderer_set_m7_split_frame(const RendererM7SplitFrame *sf) {
 
 static const uint32_t *s_ui_ov_ptr = NULL;
 static int s_ui_ov_w = 0, s_ui_ov_h = 0;
+static uint32_t s_ui_ov_gen = 0;
 
-void renderer_set_ui_overlay(const uint32_t *rgba, int w, int h) {
+void renderer_set_ui_overlay(const uint32_t *rgba, int w, int h, uint32_t gen) {
     s_ui_ov_ptr = rgba;
     s_ui_ov_w = w;
     s_ui_ov_h = h;
+    s_ui_ov_gen = gen;
+}
+
+void renderer_get_last_timings_ns(uint64_t *gl_render_ns, uint64_t *ui_overlay_ns) {
+    if (gl_render_ns) *gl_render_ns = R.last_gl_ns;
+    if (ui_overlay_ns) *ui_overlay_ns = R.last_ui_ns;
 }
 
 static bool make_pass(Pass *p, const char *name, const char *fs) {
@@ -502,10 +519,27 @@ void renderer_shutdown(void) {
     memset(&R, 0, sizeof(R));
 }
 
-void renderer_upload_snes(const uint8_t *fb, int width, int y, int h) {
-    if (!R.ready || !fb || width <= 0 || width > SNES_TEX_W) return;
-    if (h > SNES_TEX_H) h = SNES_TEX_H;
+void renderer_upload_snes(const uint8_t *fb, int width, int y, int height) {
+    if (!R.ready || !fb || width <= 0 || width > SNES_TEX_W || y < 0 || height <= 0) return;
+    if (height > SNES_TEX_H) height = SNES_TEX_H;
+    R.pending_fb = fb;
+    R.pending_w = width;
+    R.pending_y = y;
+    R.pending_h = height;
+    R.pending_dirty = true;
+    R.snes_rect[0] = 0.0f;
+    R.snes_rect[1] = 0.0f;
+    R.snes_rect[2] = (width > 1 ? (float)width - 0.5f : (float)width) / SNES_TEX_W;
+    R.snes_rect[3] = (float)height / SNES_TEX_H;
+}
 
+static void flush_pending_snes_upload(void) {
+    if (!R.pending_dirty || !R.pending_fb) return;
+    R.pending_dirty = false;
+
+    int width = R.pending_w;
+    int y = R.pending_y;
+    int h = R.pending_h;
     int iw = ((width / 2) * 5 + 2) / 4 * 2;
     if (iw > SMK_INTERNAL_MAX_W) iw = SMK_INTERNAL_MAX_W;
     if (iw != R.int_w && !make_targets(iw, SMK_INTERNAL_H)) {
@@ -517,11 +551,7 @@ void renderer_upload_snes(const uint8_t *fb, int width, int y, int h) {
     glBindTexture(GL_TEXTURE_2D, R.snes_tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, h, GL_RGBA, GL_UNSIGNED_BYTE,
-                    fb + (size_t)y * width * 4);
-    R.snes_rect[0] = 0.0f;
-    R.snes_rect[1] = 0.0f;
-    R.snes_rect[2] = (float)width / SNES_TEX_W;
-    R.snes_rect[3] = (float)h / SNES_TEX_H;
+                    R.pending_fb + (size_t)y * width * 4);
 }
 
 void renderer_get_internal_size(int *w, int *h) {
@@ -607,7 +637,7 @@ static void draw_fullscreen_m7(void) {
             float half = 0.5f / RENDERER_ABOVE_MAX;
             float rect[4] = {
                 0.0f, half,
-                (float)(s_above_cols * 2) / SNES_TEX_W,
+                (float)(s_above_cols * 2 - 0.5f) / SNES_TEX_W,
                 (float)s_above_lines / RENDERER_ABOVE_MAX - 2.0f * half,
             };
             glViewport(0, R.int_h - abot, R.int_w, abot - atop);
@@ -701,7 +731,7 @@ static void draw_sprites_internal(int vp_x, int vp_w, int pic_cols, float col_of
             if (s_spr_band[i].line1 > l1) l1 = s_spr_band[i].line1;
         }
         l1 += 9;
-        if (line_offset > 0) l1 = s_spr_lines;
+        if (s_m7_valid || line_offset > 0) l1 = s_spr_lines;
         int top = (int)((float)(line_offset) / s_spr_lines * R.int_h);
         int bot = (int)((float)(l1 + line_offset) / s_spr_lines * R.int_h + 1.0f);
         if (top < 0) top = 0;
@@ -711,9 +741,14 @@ static void draw_sprites_internal(int vp_x, int vp_w, int pic_cols, float col_of
         glScissor(0, R.int_h - bot, R.int_w, bot - top);
     }
     glDisable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
+    if (s_spr_depth_test) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_TRUE);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+    }
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -756,17 +791,26 @@ void renderer_draw_sprites(void) {
 
 static void draw_ui_overlay_pass(int out_w, int out_h) {
     if (!s_ui_ov_ptr || s_ui_ov_w <= 0 || s_ui_ov_h <= 0) return;
+    bool need_upload = false;
     if (!R.tex_ui_ov || R.ui_tex_w != s_ui_ov_w || R.ui_tex_h != s_ui_ov_h) {
         if (R.tex_ui_ov) glDeleteTextures(1, &R.tex_ui_ov);
         R.tex_ui_ov = make_texture(s_ui_ov_w, s_ui_ov_h, GL_LINEAR, NULL);
         R.ui_tex_w = s_ui_ov_w;
         R.ui_tex_h = s_ui_ov_h;
+        need_upload = true;
+    } else if (R.ui_uploaded_gen != s_ui_ov_gen) {
+        need_upload = true;
     }
-    glBindTexture(GL_TEXTURE_2D, R.tex_ui_ov);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s_ui_ov_w, s_ui_ov_h,
-                    GL_RGBA, GL_UNSIGNED_BYTE, s_ui_ov_ptr);
+    if (need_upload) {
+        glBindTexture(GL_TEXTURE_2D, R.tex_ui_ov);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s_ui_ov_w, s_ui_ov_h,
+                        GL_RGBA, GL_UNSIGNED_BYTE, s_ui_ov_ptr);
+        R.ui_uploaded_gen = s_ui_ov_gen;
+    }
 
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, out_w, out_h);
     glViewport(0, 0, out_w, out_h);
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
@@ -774,14 +818,19 @@ static void draw_ui_overlay_pass(int out_w, int out_h) {
     static const float kFull[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
     draw_pass(&R.ui_ov, R.tex_ui_ov, kFull, true);
     glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
 }
 
 void renderer_draw(int out_w, int out_h, int top_inset,
                    float bar_r, float bar_g, float bar_b,
                    const RendererSettings *s) {
     if (!R.ready) return;
+    u64 t_gl0 = armTicksToNs(armGetSystemTick());
     static const float kFull[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
     (void)top_inset; (void)bar_r; (void)bar_g; (void)bar_b;
+
+    flush_pending_snes_upload();
+    if (!R.ready) return;
 
     glBindVertexArray(R.vao);
     glDisable(GL_BLEND);
@@ -870,6 +919,7 @@ void renderer_draw(int out_w, int out_h, int top_inset,
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, out_w, out_h);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -881,6 +931,9 @@ void renderer_draw(int out_w, int out_h, int top_inset,
         vh = (int)((long)out_w * R.int_h / R.int_w);
     int vx = (out_w - vw) / 2;
     int vy = (out_h - vh) / 2;
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(vx, vy, vw, vh);
     glViewport(vx, vy, vw, vh);
 
     int filter = s ? s->filter : SMK_FILTER_SHARP;
@@ -895,7 +948,12 @@ void renderer_draw(int out_w, int out_h, int top_inset,
     glUniform1i(R.out_sharp, filter == SMK_FILTER_SHARP ? 1 : 0);
     glUniform1f(R.out_scan, (s && s->scanlines) ? 1.0f : 0.0f);
     draw_pass(&R.out, final_tex, kFull, false);
+    glDisable(GL_SCISSOR_TEST);
 
+    u64 t_ui0 = armTicksToNs(armGetSystemTick());
+    R.last_gl_ns = t_ui0 - t_gl0;
     draw_ui_overlay_pass(out_w, out_h);
+    u64 t_ui1 = armTicksToNs(armGetSystemTick());
+    R.last_ui_ns = t_ui1 - t_ui0;
     glViewport(0, 0, out_w, out_h);
 }

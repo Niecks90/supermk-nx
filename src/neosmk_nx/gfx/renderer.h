@@ -72,7 +72,10 @@ void renderer_set_hud(const uint8_t *pixels, int cols, int lines);
 unsigned renderer_hud_texture(int *cols, int *lines);
 
 /* Upload optional Switch RGBA8888 UI overlay (QoL menu / FPS HUD / missing-ROM screen). */
-void renderer_set_ui_overlay(const uint32_t *rgba, int w, int h);
+void renderer_set_ui_overlay(const uint32_t *rgba, int w, int h, uint32_t gen);
+
+/* Query nanoseconds spent in GL scene/output passes vs UI overlay during last draw. */
+void renderer_get_last_timings_ns(uint64_t *gl_render_ns, uint64_t *ui_overlay_ns);
 
 void renderer_draw(int out_w, int out_h, int top_inset,
                    float bar_r, float bar_g, float bar_b,

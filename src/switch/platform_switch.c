@@ -19,6 +19,7 @@ extern void recomp_input_switch_poll_ui(bool allow_qol_toggle, float fps, float 
 /* ---- EGL / GLES 3.0 State ---- */
 static NWindow    *s_nwin = NULL;
 static EGLDisplay  s_egl_display = EGL_NO_DISPLAY;
+static EGLConfig   s_egl_config = NULL;
 static EGLContext  s_egl_context = EGL_NO_CONTEXT;
 static EGLSurface  s_egl_surface = EGL_NO_SURFACE;
 static int         s_out_w = 1280;
@@ -28,14 +29,14 @@ static bool        s_has_frame = false;
 static bool        s_no_rom_mode = false;
 
 /* ---- audout State (32040 Hz LakeSnes -> 48000 Hz Switch Stereo S16) ---- */
-#define AUDOUT_NUM_BUFS    4
-#define AUDOUT_BUF_FRAMES  1024
+#define AUDOUT_NUM_BUFS    3
+#define AUDOUT_BUF_FRAMES  800
 #define AUDOUT_BUF_BYTES   (AUDOUT_BUF_FRAMES * 2 * sizeof(int16_t))
 static bool           s_aud_ready = false;
 static AudioOutBuffer s_aud_bufs[AUDOUT_NUM_BUFS];
 static int16_t       *s_aud_mem[AUDOUT_NUM_BUFS];
 static bool           s_aud_queued[AUDOUT_NUM_BUFS];
-static double         s_resamp_pos = 0.0;
+static int32_t        s_resamp_pos_fp = 0;
 static int16_t        s_prev_l = 0, s_prev_r = 0;
 
 /* ---- Fixed-timestep Scheduler ---- */
@@ -48,8 +49,125 @@ static float  s_fps = 60.0f;
 static float  s_tick_rate = 60.0f;
 static float  s_frame_ms = 16.67f;
 
+/* ---- Lightweight 5-interval Boot Profiler ---- */
+static u64    s_prof_emu_ns = 0;
+static u64    s_prof_snes_ns = 0;
+static u64    s_prof_cpu_ns = 0;
+static u64    s_prof_ppu_ns = 0;
+static u64    s_prof_ppu_bg_ns = 0;
+static u64    s_prof_ppu_obj_ns = 0;
+static u64    s_prof_ppu_m7_ns = 0;
+static u64    s_prof_apu_ns = 0;
+static u64    s_prof_other_ns = 0;
+static u64    s_prof_post_emu_ns = 0;
+static u64    s_prof_gl_ns = 0;
+static u64    s_prof_ui_ns = 0;
+static u64    s_prof_swap_ns = 0;
+static u64    s_prof_audio_ns = 0;
+static u64    s_prof_sleep_ns = 0;
+static u64    s_last_audio_ns = 0;
+static u64    s_last_snes_run_ns = 0;
+static int    s_prof_steps = 0;
+static int    s_prof_frames = 0;
+static int    s_prof_intervals = 0;
+
 static u64 now_ns(void) {
     return armTicksToNs(armGetSystemTick());
+}
+
+bool platform_switch_prof_active(void) {
+    return s_prof_intervals < 5;
+}
+
+void platform_switch_set_last_snes_run_ns(u64 ns) {
+    s_last_snes_run_ns = ns;
+}
+
+void platform_switch_record_snes_sub_ns(u64 cpu_ns, u64 ppu_ns, u64 apu_ns, u64 other_ns) {
+    if (s_prof_intervals >= 5) return;
+    s_prof_cpu_ns += cpu_ns;
+    s_prof_ppu_ns += ppu_ns;
+    s_prof_apu_ns += apu_ns;
+    s_prof_other_ns += other_ns;
+}
+
+void platform_switch_record_ppu_sub_ns(u64 bg_ns, u64 obj_ns, u64 m7_ns) {
+    if (s_prof_intervals >= 5) return;
+    s_prof_ppu_bg_ns += bg_ns;
+    s_prof_ppu_obj_ns += obj_ns;
+    s_prof_ppu_m7_ns += m7_ns;
+}
+
+void platform_switch_record_emu_ns(u64 total_ns) {
+    if (s_prof_intervals >= 5) {
+        s_last_audio_ns = 0;
+        s_last_snes_run_ns = 0;
+        return;
+    }
+    u64 net = (total_ns > s_last_audio_ns) ? (total_ns - s_last_audio_ns) : 0;
+    u64 snes_ns = (s_last_snes_run_ns <= net) ? s_last_snes_run_ns : net;
+    u64 post_ns = net - snes_ns;
+    s_last_audio_ns = 0;
+    s_last_snes_run_ns = 0;
+    s_prof_emu_ns += net;
+    s_prof_snes_ns += snes_ns;
+    s_prof_post_emu_ns += post_ns;
+    s_prof_steps += 1;
+}
+
+void platform_switch_flush_prof_if_due(FILE *log_file) {
+    if (s_prof_intervals >= 5) return;
+    s_prof_frames++;
+    if (s_prof_frames < 120) return;
+
+    s_prof_intervals++;
+    if (log_file) {
+        double n = (double)s_prof_frames * 1e6;
+        double steps = (double)s_prof_steps / (double)s_prof_frames;
+        fprintf(log_file,
+                "[PROF #%d f=120] steps=%.2f emu_step=%.2fms "
+                "(snes_run=%.2fms cpu_ms=%.2fms ppu_ms=%.2fms [ppu_bg_ms=%.2fms ppu_obj_ms=%.2fms ppu_m7_ms=%.2fms] apu_ms=%.2fms other_ms=%.2fms post_emu=%.2fms) "
+                "gl_render=%.2fms ui_overlay=%.2fms egl_swap=%.2fms audio=%.2fms sleep=%.2fms (%dx%d)\n",
+                s_prof_intervals, steps,
+                s_prof_emu_ns / n, s_prof_snes_ns / n,
+                s_prof_cpu_ns / n, s_prof_ppu_ns / n,
+                s_prof_ppu_bg_ns / n, s_prof_ppu_obj_ns / n, s_prof_ppu_m7_ns / n,
+                s_prof_apu_ns / n, s_prof_other_ns / n,
+                s_prof_post_emu_ns / n,
+                s_prof_gl_ns / n, s_prof_ui_ns / n,
+                s_prof_swap_ns / n, s_prof_audio_ns / n, s_prof_sleep_ns / n,
+                s_out_w, s_out_h);
+        fflush(log_file);
+    }
+    s_prof_emu_ns = 0;
+    s_prof_snes_ns = 0;
+    s_prof_cpu_ns = 0;
+    s_prof_ppu_ns = 0;
+    s_prof_ppu_bg_ns = 0;
+    s_prof_ppu_obj_ns = 0;
+    s_prof_ppu_m7_ns = 0;
+    s_prof_apu_ns = 0;
+    s_prof_other_ns = 0;
+    s_prof_post_emu_ns = 0;
+    s_prof_gl_ns = 0;
+    s_prof_ui_ns = 0;
+    s_prof_swap_ns = 0;
+    s_prof_audio_ns = 0;
+    s_prof_sleep_ns = 0;
+    s_prof_steps = 0;
+    s_prof_frames = 0;
+}
+
+static bool create_window_surface(int w, int h) {
+    if (!s_nwin || s_egl_display == EGL_NO_DISPLAY || !s_egl_config) return false;
+    nwindowSetDimensions(s_nwin, (u32)w, (u32)h);
+    nwindowSetCrop(s_nwin, 0, 0, w, h);
+    s_egl_surface = eglCreateWindowSurface(s_egl_display, s_egl_config, s_nwin, NULL);
+    if (s_egl_surface == EGL_NO_SURFACE) {
+        fprintf(stderr, "platform_switch: eglCreateWindowSurface failed (%dx%d)\n", w, h);
+        return false;
+    }
+    return true;
 }
 
 static void update_display_mode(void) {
@@ -57,23 +175,36 @@ static void update_display_mode(void) {
     AppletOperationMode mode = appletGetOperationMode();
     int target_w = (mode == AppletOperationMode_Console) ? 1920 : 1280;
     int target_h = (mode == AppletOperationMode_Console) ? 1080 : 720;
-    if (target_w != s_out_w || target_h != s_out_h) {
-        s_out_w = target_w;
-        s_out_h = target_h;
-        nwindowSetCrop(s_nwin, 0, 0, target_w, target_h);
+    if (target_w == s_out_w && target_h == s_out_h) return;
+
+    if (s_egl_display != EGL_NO_DISPLAY && s_egl_context != EGL_NO_CONTEXT) {
+        eglMakeCurrent(s_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (s_egl_surface != EGL_NO_SURFACE) {
+            eglDestroySurface(s_egl_display, s_egl_surface);
+            s_egl_surface = EGL_NO_SURFACE;
+        }
+        if (create_window_surface(target_w, target_h) &&
+            eglMakeCurrent(s_egl_display, s_egl_surface, s_egl_surface, s_egl_context)) {
+            if (s_last_vsync >= 0) {
+                eglSwapInterval(s_egl_display, s_last_vsync ? 1 : 0);
+            }
+        }
     }
+    s_out_w = target_w;
+    s_out_h = target_h;
 }
 
 static bool init_egl(void) {
+    setenv("MESA_NO_ERROR", "1", 1);
     s_nwin = nwindowGetDefault();
     if (!s_nwin) {
         fprintf(stderr, "platform_switch: nwindowGetDefault failed\n");
         return false;
     }
-    nwindowSetDimensions(s_nwin, 1920, 1080);
-    s_out_w = 0;
-    s_out_h = 0;
-    update_display_mode();
+
+    AppletOperationMode mode = appletGetOperationMode();
+    s_out_w = (mode == AppletOperationMode_Console) ? 1920 : 1280;
+    s_out_h = (mode == AppletOperationMode_Console) ? 1080 : 720;
 
     s_egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (s_egl_display == EGL_NO_DISPLAY) {
@@ -116,10 +247,9 @@ static bool init_egl(void) {
             return false;
         }
     }
+    s_egl_config = config;
 
-    s_egl_surface = eglCreateWindowSurface(s_egl_display, config, s_nwin, NULL);
-    if (s_egl_surface == EGL_NO_SURFACE) {
-        fprintf(stderr, "platform_switch: eglCreateWindowSurface failed\n");
+    if (!create_window_surface(s_out_w, s_out_h)) {
         return false;
     }
 
@@ -190,6 +320,7 @@ bool platform_init(const char *window_title, int scale) {
         fprintf(stderr, "platform_switch: renderer_init failed\n");
         return false;
     }
+    update_display_mode();
     init_audio();
 
     s_start_ns = now_ns();
@@ -217,13 +348,16 @@ void platform_present(void) {
         s_last_vsync = want_vsync;
     }
 
+    u64 t_ui0 = now_ns();
     const uint32_t *ui_rgba = NULL;
     int ui_w = 0, ui_h = 0;
-    if (menu_overlay_get_ui_overlay(&ui_rgba, &ui_w, &ui_h)) {
-        renderer_set_ui_overlay(ui_rgba, ui_w, ui_h);
+    uint32_t ui_gen = 0;
+    if (menu_overlay_get_ui_overlay(&ui_rgba, &ui_w, &ui_h, &ui_gen)) {
+        renderer_set_ui_overlay(ui_rgba, ui_w, ui_h, ui_gen);
     } else {
-        renderer_set_ui_overlay(NULL, 0, 0);
+        renderer_set_ui_overlay(NULL, 0, 0, 0);
     }
+    u64 ui_cpu_ns = now_ns() - t_ui0;
 
     if (s_has_frame || s_no_rom_mode) {
         RendererSettings rs;
@@ -231,7 +365,18 @@ void platform_present(void) {
         rs.fxaa = menu_overlay_get_fxaa();
         rs.scanlines = menu_overlay_get_scanlines();
         renderer_draw(s_out_w, s_out_h, 0, 0.0f, 0.0f, 0.0f, &rs);
+
+        u64 t_sw0 = now_ns();
         eglSwapBuffers(s_egl_display, s_egl_surface);
+        u64 swap_ns = now_ns() - t_sw0;
+
+        if (s_prof_intervals < 5) {
+            uint64_t gl_ns = 0, ui_gl_ns = 0;
+            renderer_get_last_timings_ns(&gl_ns, &ui_gl_ns);
+            s_prof_gl_ns += gl_ns;
+            s_prof_ui_ns += ui_cpu_ns + ui_gl_ns;
+            s_prof_swap_ns += swap_ns;
+        }
         s_stat_presents++;
     }
 
@@ -251,8 +396,9 @@ void platform_present(void) {
 
 void platform_queue_audio(const int16_t *samples, int sample_count) {
     if (!s_aud_ready || !samples || sample_count <= 0) return;
+    u64 t_aud0 = now_ns();
 
-    /* Reclaim finished buffers without stalling */
+    /* Reclaim all released buffers immediately without stalling */
     AudioOutBuffer *released = NULL;
     u32 rel_count = 0;
     while (R_SUCCEEDED(audoutGetReleasedAudioOutBuffer(&released, &rel_count)) && released != NULL) {
@@ -269,41 +415,46 @@ void platform_queue_audio(const int16_t *samples, int sample_count) {
     for (int i = 0; i < AUDOUT_NUM_BUFS; i++) {
         if (!s_aud_queued[i]) { slot = i; break; }
     }
-    if (slot < 0) return; /* Queue saturated: drop packet instead of stalling video */
+    if (slot < 0) {
+        u64 dt = now_ns() - t_aud0;
+        s_last_audio_ns = dt;
+        if (s_prof_intervals < 5) s_prof_audio_ns += dt;
+        return;
+    }
 
     float vol = menu_overlay_is_active() ? 0.0f : menu_overlay_get_volume();
     int16_t *dst = s_aud_mem[slot];
-    const double step = 32040.0 / 48000.0;
+    const int32_t step_fp = (int32_t)(((int64_t)32040 << 16) / 48000);
     int out_frames = 0;
 
     if (vol <= 0.001f) {
-        out_frames = (int)((double)sample_count / step);
+        out_frames = (int)(((int64_t)sample_count << 16) / step_fp);
         if (out_frames > AUDOUT_BUF_FRAMES) out_frames = AUDOUT_BUF_FRAMES;
         memset(dst, 0, (size_t)out_frames * 4);
-        s_resamp_pos = 0.0;
+        s_resamp_pos_fp = 0;
         s_prev_l = 0;
         s_prev_r = 0;
     } else {
-        double pos = s_resamp_pos;
-        while (pos < (double)sample_count && out_frames < AUDOUT_BUF_FRAMES) {
-            int idx = (int)floor(pos);
-            double frac = pos - (double)idx;
-            int16_t l0 = (idx < 0) ? s_prev_l : samples[idx * 2 + 0];
-            int16_t r0 = (idx < 0) ? s_prev_r : samples[idx * 2 + 1];
-            int16_t l1 = (idx + 1 < sample_count) ? samples[(idx + 1) * 2 + 0] : samples[(sample_count - 1) * 2 + 0];
-            int16_t r1 = (idx + 1 < sample_count) ? samples[(idx + 1) * 2 + 1] : samples[(sample_count - 1) * 2 + 1];
-            float fl = ((float)l0 + (float)(l1 - l0) * (float)frac) * vol;
-            float fr = ((float)r0 + (float)(r1 - r0) * (float)frac) * vol;
-            if (fl > 32767.0f) fl = 32767.0f;
-            if (fl < -32768.0f) fl = -32768.0f;
-            if (fr > 32767.0f) fr = 32767.0f;
-            if (fr < -32768.0f) fr = -32768.0f;
+        int32_t pos = s_resamp_pos_fp;
+        int32_t limit = sample_count << 16;
+        int32_t vol_q8 = (int32_t)(vol * 256.0f);
+        while (pos < limit && out_frames < AUDOUT_BUF_FRAMES) {
+            int idx = pos >> 16;
+            int32_t frac = (pos & 0xFFFF) >> 8; /* Q8 */
+            int32_t l0 = (idx < 0) ? s_prev_l : samples[idx * 2 + 0];
+            int32_t r0 = (idx < 0) ? s_prev_r : samples[idx * 2 + 1];
+            int32_t l1 = (idx + 1 < sample_count) ? samples[(idx + 1) * 2 + 0] : samples[(sample_count - 1) * 2 + 0];
+            int32_t r1 = (idx + 1 < sample_count) ? samples[(idx + 1) * 2 + 1] : samples[(sample_count - 1) * 2 + 1];
+            int32_t fl = ((l0 + (((l1 - l0) * frac) >> 8)) * vol_q8) >> 8;
+            int32_t fr = ((r0 + (((r1 - r0) * frac) >> 8)) * vol_q8) >> 8;
+            if (fl > 32767) fl = 32767; else if (fl < -32768) fl = -32768;
+            if (fr > 32767) fr = 32767; else if (fr < -32768) fr = -32768;
             dst[out_frames * 2 + 0] = (int16_t)fl;
             dst[out_frames * 2 + 1] = (int16_t)fr;
             out_frames++;
-            pos += step;
+            pos += step_fp;
         }
-        s_resamp_pos = pos - (double)sample_count;
+        s_resamp_pos_fp = pos - limit;
         s_prev_l = samples[(sample_count - 1) * 2 + 0];
         s_prev_r = samples[(sample_count - 1) * 2 + 1];
     }
@@ -314,6 +465,9 @@ void platform_queue_audio(const int16_t *samples, int sample_count) {
             s_aud_queued[slot] = true;
         }
     }
+    u64 dt = now_ns() - t_aud0;
+    s_last_audio_ns = dt;
+    if (s_prof_intervals < 5) s_prof_audio_ns += dt;
 }
 
 bool platform_poll_events(void) {
@@ -326,29 +480,30 @@ int platform_ticks_due(void) {
     const u64 period_ns = (u64)(1000000000.0 / SNES_TICK_HZ);
     if (menu_overlay_is_active()) {
         s_next_tick_ns = now_ns() + period_ns;
+        u64 t0 = now_ns();
         svcSleepThread(8000000ULL);
+        if (s_prof_intervals < 5) s_prof_sleep_ns += now_ns() - t0;
         return 0;
     }
 
     u64 t = now_ns();
-    if (t < s_next_tick_ns) {
+    if (!menu_overlay_get_vsync() && t < s_next_tick_ns) {
+        u64 t0 = t;
         u64 wait = s_next_tick_ns - t;
-        if (wait > 1000000ULL) svcSleepThread(wait - 500000ULL);
+        if (wait > 1500000ULL) svcSleepThread(wait - 750000ULL);
         while ((t = now_ns()) < s_next_tick_ns) {
             svcSleepThread(0);
         }
+        if (s_prof_intervals < 5) s_prof_sleep_ns += now_ns() - t0;
     }
 
-    int ticks = 0;
-    while (t >= s_next_tick_ns && ticks < 3) {
-        s_next_tick_ns += period_ns;
-        ticks++;
-    }
-    if (t >= s_next_tick_ns + 4 * period_ns) {
+    /* Cap to 1 step per rendered frame to avoid any catch-up spiral of death */
+    s_next_tick_ns += period_ns;
+    if (t > s_next_tick_ns + period_ns) {
         s_next_tick_ns = t + period_ns;
     }
-    s_stat_ticks += ticks;
-    return ticks;
+    s_stat_ticks += 1;
+    return 1;
 }
 
 void platform_get_stats(float *present_fps, float *tick_rate, float *frame_ms) {

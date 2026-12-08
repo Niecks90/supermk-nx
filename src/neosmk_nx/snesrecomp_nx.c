@@ -16,6 +16,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SWITCH__
+#include <switch.h>
+bool platform_switch_prof_active(void);
+void platform_switch_set_last_snes_run_ns(u64 ns);
+void platform_switch_record_snes_sub_ns(u64 cpu_ns, u64 ppu_ns, u64 apu_ns, u64 other_ns);
+#endif
+extern void ppu_setGpuHint(Ppu *ppu, bool gpuFloorActive, int m7Line0, int m7Line1);
+extern bool g_snesProfActive;
+extern uint64_t g_snesProfPpuNs;
+extern uint64_t g_snesProfPpuBgNs;
+extern uint64_t g_snesProfPpuObjNs;
+extern uint64_t g_snesProfPpuM7Ns;
+extern uint64_t g_snesProfApuNs;
+extern uint64_t g_snesProfOtherNs;
+void platform_switch_record_ppu_sub_ns(u64 bg_ns, u64 obj_ns, u64 m7_ns);
 
 static Snes *s_snes = NULL;
 static uint8_t s_pixel_buf[512 * 480 * 4];
@@ -124,6 +139,8 @@ bool snesrecomp_load_sram(const char *path) {
 }
 
 bool snesrecomp_save_sram(const char *path) {
+    static uint32_t s_last_sram_hash = 0;
+    static bool s_have_sram_hash = false;
     if (!s_snes || !path) return false;
     int sz = snes_saveBattery(s_snes, NULL);
     if (sz <= 0) return false;
@@ -131,14 +148,27 @@ bool snesrecomp_save_sram(const char *path) {
     if (!buf) return false;
     bool ok = false;
     if (snes_saveBattery(s_snes, buf) == sz) {
+        uint32_t h = 2166136261u;
+        for (int i = 0; i < sz; i++) { h ^= buf[i]; h *= 16777619u; }
+        if (s_have_sram_hash && h == s_last_sram_hash) {
+            free(buf);
+            return true;
+        }
         FILE *f = fopen(path, "wb");
         if (f) {
             ok = (int)fwrite(buf, 1, (size_t)sz, f) == sz;
             fclose(f);
+            if (ok) { s_last_sram_hash = h; s_have_sram_hash = true; }
         }
     }
     free(buf);
     return ok;
+}
+
+static bool is_in_active_race(const Snes *snes) {
+    if (!snes) return false;
+    uint16_t state = (uint16_t)snes->ram[0x0036] | ((uint16_t)snes->ram[0x0037] << 8);
+    return state == 0x0002;
 }
 
 static bool is_2p_chase(const M7View *v) {
@@ -156,13 +186,17 @@ static int widescreen_ext(int aspect) {
 }
 
 static void apply_widescreen(void) {
+    /* Only widen during active races so title/select 2D layers never wrap into 16:9 margins. */
+    if (!is_in_active_race(s_snes)) {
+        ppu_setWidescreen(s_snes->ppu, 0, ppu_wideModeMode7);
+        return;
+    }
     int aspect = menu_overlay_get_aspect();
     if (is_2p_chase(&s_view)) {
         int split = menu_overlay_get_2p_split();
         aspect = (split == 2) ? SNESRECOMP_ASPECT_4_3 : SNESRECOMP_ASPECT_16_9;
     }
-    ppu_setWidescreen(s_snes->ppu, widescreen_ext(aspect),
-                      menu_overlay_get_wide_menus() ? ppu_wideModeAlways : ppu_wideModeMode7);
+    ppu_setWidescreen(s_snes->ppu, widescreen_ext(aspect), ppu_wideModeMode7);
 }
 
 static SnesHudConfig s_hud_cfg;
@@ -309,6 +343,10 @@ static void apply_track_layers(void) {
     for (int i = 0; i < s_view.nbands; i++) nchase += s_view.band[i].chase ? 1 : 0;
     ppu_setAnchors(s_snes->ppu, s_anchor_on && nchase == 1, 1, 239, s_anchor_obj, s_anchor_bg,
                    s_anchor_bg_min, s_anchor_cw);
+    bool gpu_floor = is_in_active_race(s_snes) && s_view.layout == M7_LAYOUT_FULLSCREEN &&
+                     l1 > 0 && s_spr_on && s_snes->ppu->hudEnabled;
+    int m7l0 = (s_view.nbands > 0) ? s_view.band[0].line0 : 0;
+    ppu_setGpuHint(s_snes->ppu, gpu_floor, m7l0, l1);
 }
 
 static int s_spr_cols = 0, s_spr_lines = 0;
@@ -464,7 +502,7 @@ static void decide_layout(const uint8_t *pix, int width, int row0, int rows_per_
     v->layout = M7_LAYOUT_NATIVE;
     v->line_offset = 0;
     v->top_skip = 0;
-    if (v->nbands == 0) return;
+    if (!is_in_active_race(s_snes) || v->nbands == 0) return;
 
     /* Check 2-player vertical side-by-side layout */
     if (v->nbands >= 2 && v->band[0].chase && v->band[1].chase &&
@@ -556,7 +594,7 @@ static void decide_layout(const uint8_t *pix, int width, int row0, int rows_per_
     populate_m7_shared(m, top, v);
     m->line_offset = shift;
     m->band_first = skip + 1;
-    m->band_last = top->line1;
+    m->band_last = (top->line0 > m->band_first) ? (top->line0 - 1) : (m->band_first - 1);
     m->sky[0] = best[0]; m->sky[1] = best[1]; m->sky[2] = best[2];
 }
 
@@ -649,8 +687,27 @@ void snesrecomp_realframe_end(void) {
     apply_above();
     apply_track_layers();
     if (s_preframe) s_preframe(s_preframe_user);
+#ifdef __SWITCH__
+    bool prof = platform_switch_prof_active();
+    g_snesProfActive = prof;
+    u64 t_snes0 = prof ? armTicksToNs(armGetSystemTick()) : 0;
+#else
+    g_snesProfActive = false;
+#endif
     snes_runFrame(s_snes);
-    snes_setPixels(s_snes, s_pixel_buf);
+#ifdef __SWITCH__
+    if (prof) {
+        u64 snes_ns = armTicksToNs(armGetSystemTick()) - t_snes0;
+        u64 sub_sum = g_snesProfPpuNs + g_snesProfApuNs + g_snesProfOtherNs;
+        u64 cpu_ns = (snes_ns > sub_sum) ? (snes_ns - sub_sum) : 0;
+        platform_switch_set_last_snes_run_ns(snes_ns);
+        platform_switch_record_snes_sub_ns(cpu_ns, g_snesProfPpuNs, g_snesProfApuNs, g_snesProfOtherNs);
+        platform_switch_record_ppu_sub_ns(g_snesProfPpuBgNs, g_snesProfPpuObjNs, g_snesProfPpuM7Ns);
+    }
+#endif
+    if (s_snes->ppu->wideExt == 0) {
+        snes_setPixels(s_snes, s_pixel_buf);
+    }
     snes_setSamples(s_snes, s_audio_buf, SAMPLES_PER_FRAME);
     submit_video();
     platform_queue_audio(s_audio_buf, SAMPLES_PER_FRAME);

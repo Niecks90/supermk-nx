@@ -10,6 +10,7 @@
  * - Fixed-timestep NeoSMK loop (recomp/realframe + neo_tick + GLES3 60 FPS present)
  */
 #include "snesrecomp/snesrecomp.h"
+#include "snesrecomp/m7view.h"
 #include "snesrecomp/menu_overlay.h"
 #include "smk/functions.h"
 #include "neo.h"
@@ -25,6 +26,8 @@
 size_t __nx_main_thread_stack_size = 1024 * 1024;
 
 extern void platform_switch_set_no_rom_mode(bool active);
+extern void platform_switch_record_emu_ns(u64 total_ns);
+extern void platform_switch_flush_prof_if_due(FILE *log_file);
 extern bool snesrecomp_load_sram(const char *path);
 extern bool snesrecomp_save_sram(const char *path);
 
@@ -151,6 +154,8 @@ int main(int argc, char *argv[]) {
     boot_log("[5/6] ROM + save.srm loaded; entering NeoSMK 60 FPS main loop");
 
     int sram_sync_counter = 0;
+    int boot_frames_logged = 0;
+    bool logged_m7_trans = false;
     while (snesrecomp_poll()) {
         if (menu_overlay_take_reset()) {
             snesrecomp_save_sram(kSramPath);
@@ -183,17 +188,39 @@ int main(int argc, char *argv[]) {
         }
 
         int due = snesrecomp_ticks_due();
+        if (due > 1) due = 1;
         for (int i = 0; i < due; i++) {
+            u64 t_emu0 = armTicksToNs(armGetSystemTick());
             snesrecomp_realframe_begin();
             snesrecomp_realframe_end();
             neo_tick();
-            if (++sram_sync_counter >= 300) { /* flush SRAM periodically (~5s) */
+            if (boot_frames_logged < 5) {
+                boot_frames_logged++;
+                const M7View *mv = snesrecomp_m7_view();
+                char fbuf[128];
+                snprintf(fbuf, sizeof(fbuf), "[BOOT-FRAME %d] mode7=%d layout=%d cols=%d",
+                         boot_frames_logged, (mv && mv->nbands > 0) ? 1 : 0,
+                         mv ? mv->layout : 0, mv ? mv->cols : 0);
+                boot_log(fbuf);
+            } else if (!logged_m7_trans) {
+                const M7View *mv = snesrecomp_m7_view();
+                if (mv && mv->nbands > 0) {
+                    logged_m7_trans = true;
+                    char fbuf[128];
+                    snprintf(fbuf, sizeof(fbuf), "[BOOT-M7-TRANSITION] mode7=1 nbands=%d layout=%d cols=%d",
+                             mv->nbands, mv->layout, mv->cols);
+                    boot_log(fbuf);
+                }
+            }
+            platform_switch_record_emu_ns(armTicksToNs(armGetSystemTick()) - t_emu0);
+            if (++sram_sync_counter >= 300) { /* flush SRAM periodically only when changed */
                 sram_sync_counter = 0;
                 snesrecomp_save_sram(kSramPath);
             }
         }
         if (due > 0 || menu_overlay_is_active()) {
             snesrecomp_present();
+            if (due > 0) platform_switch_flush_prof_if_due(s_log);
         }
     }
 

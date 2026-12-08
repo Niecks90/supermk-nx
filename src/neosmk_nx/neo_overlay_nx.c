@@ -15,7 +15,7 @@
 #include <snesrecomp/snesrecomp.h>
 
 static int s_markers = 0;
-static int s_itemboxes = 1;
+static int s_itemboxes = 0;
 static int s_minimap = 1;
 static int s_mk8_hud = 1;
 
@@ -211,6 +211,52 @@ static void player_front_boxes(const M7View *v, const NeoWorld *w) {
     }
 }
 
+extern void renderer_set_any3d(bool any3d);
+extern void scene3d_set_2d_mode(bool on);
+
+static void draw_billboards_2d(const Scene3DFrame *f, const M7View *v, const NeoWorld *w) {
+    if (v->layout != M7_LAYOUT_FULLSCREEN || !v->band[0].chase) return;
+    NeoBill2D list[SMK_RACER_COUNT + 8];
+    int n = neo_karts_collect_2d(v, w, list, SMK_RACER_COUNT);
+    n += neo_pipes_collect_2d(v, list + n, 8);
+    if (n == 0) return;
+    /* Back-to-front painter's order so karts and pipes overlap cleanly with zero depth writes */
+    for (int i = 1; i < n; i++) {
+        NeoBill2D key = list[i];
+        int j = i - 1;
+        while (j >= 0 && list[j].depth < key.depth) {
+            list[j + 1] = list[j];
+            j--;
+        }
+        list[j + 1] = key;
+    }
+    const M7Band *b = &v->band[0];
+    static const float light[3] = { 0.35f, 0.55f, -1.0f };
+    float clip[16];
+    m7view_clip_matrix(v, b, M7VIEW_NEAR_Z, M7VIEW_FAR_Z, clip);
+    int l0, l1;
+    if (!neo_band_lines(v, b, 0, &l0, &l1)) return;
+    scene3d_clip_lines(f, l0, l1);
+    scene3d_set_2d_mode(true);
+    scene3d_begin(clip, light);
+    float br = b->brightness;
+    float tint[4] = { br, br, br, 1.0f };
+    for (int k = 0; k < n; k++) {
+        if (list[k].shadow) {
+            scene3d_blob_shadow(list[k].x, list[k].y, list[k].shadow_r, 0.45f * br);
+        }
+        scene3d_billboard(list[k].tex, list[k].uv0, list[k].uv1, list[k].x, list[k].y,
+                          list[k].z, b->right, list[k].world_w, list[k].world_h, tint);
+    }
+    scene3d_end();
+    scene3d_set_2d_mode(false);
+}
+
+static bool is_any3d_enabled(void) {
+    return s_itemboxes || s_markers || neo_track_coins_enabled() ||
+           neo_track_walls_enabled() || neo_pipes_is_3d();
+}
+
 static void neo_scene(const Scene3DFrame *f, void *user) {
     (void)user;
     const M7View *v = snesrecomp_m7_view();
@@ -230,14 +276,23 @@ static void neo_scene(const Scene3DFrame *f, void *user) {
     if (w.in_race) {
         static uint32_t frames = 0;
         if (band_filter <= 0) frames++;
-        neo_track_draw(f, v, &w, frames / 60.0f);
-        neo_pipes_draw(f, v, &w);
-        neo_karts_draw(f, v, &w);
-        if (s_itemboxes) neo_itembox_draw(f, v, frames / 60.0f);
-        draw_player_fx(f, v, &w);
-        if (s_markers) draw_markers(f, v, &w);
-        player_front_boxes(v, &w);
-        if (band_filter < 0) scene3d_sprites();
+        if (is_any3d_enabled()) {
+            scene3d_set_2d_mode(false);
+            neo_track_draw(f, v, &w, frames / 60.0f);
+            neo_pipes_draw(f, v, &w);
+            neo_karts_draw(f, v, &w);
+            if (s_itemboxes) neo_itembox_draw(f, v, frames / 60.0f);
+            draw_player_fx(f, v, &w);
+            if (s_markers) draw_markers(f, v, &w);
+            player_front_boxes(v, &w);
+            if (band_filter < 0) scene3d_sprites();
+        } else {
+            if (band_filter < 0) scene3d_sprites();
+            draw_billboards_2d(f, v, &w);
+            scene3d_set_2d_mode(true);
+            draw_player_fx(f, v, &w);
+            scene3d_set_2d_mode(false);
+        }
     }
 
     if (band_filter < 0 && (snesrecomp_hud()->valid || w.in_race)) {
@@ -261,8 +316,8 @@ static void configure_anchors(void) {
 void neo_overlay_sync(bool in_race) {
     static int applied = -1;
     if (applied != (int)in_race) { configure_hud(in_race); applied = in_race; }
-    bool any3d = s_itemboxes || s_markers || neo_track_coins_enabled() || neo_track_walls_enabled();
-    snesrecomp_set_sprite_layer(in_race && any3d, NULL, k_front_oam);
+    renderer_set_any3d(is_any3d_enabled());
+    snesrecomp_set_sprite_layer(in_race, NULL, k_front_oam);
     snesrecomp_set_sprite_front_palettes(1 << 4);
     static int anchors = -1;
     int want = in_race;

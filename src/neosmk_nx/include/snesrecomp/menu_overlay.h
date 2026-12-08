@@ -59,7 +59,7 @@ void  menu_overlay_switch_toast(const char *msg, int frames);
 void  menu_overlay_switch_refresh_slots(void);
 int   menu_overlay_take_save_slot(int *slot_out);
 int   menu_overlay_take_load_slot(int *slot_out);
-bool  menu_overlay_get_ui_overlay(const uint32_t **rgba, int *w, int *h);
+bool  menu_overlay_get_ui_overlay(const uint32_t **rgba, int *w, int *h, uint32_t *gen_out);
 
 /* Missing ROM overlay control (used before ROM loads cleanly) */
 void  menu_overlay_set_no_rom(bool missing, const char *expected_dir, const char *status_msg);

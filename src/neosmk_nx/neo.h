@@ -75,9 +75,21 @@ void neo_overlay_sync(bool in_race);
 void neo_pipes_register_options(void);
 void neo_pipes_install(void);
 void neo_pipes_draw(const Scene3DFrame *f, const M7View *v, const NeoWorld *w);
+bool neo_pipes_is_3d(void);
 
 void neo_karts_draw(const Scene3DFrame *f, const M7View *v, const NeoWorld *w);
 bool neo_karts_sprite_box(float col, float line, float px_per_unit, float box[4], float *bottom);
+
+typedef struct {
+    const Scene3DTex *tex;
+    float uv0[2], uv1[2];
+    float x, y, z, world_w, world_h, depth;
+    bool  shadow;
+    float shadow_r;
+} NeoBill2D;
+
+int neo_karts_collect_2d(const M7View *v, const NeoWorld *w, NeoBill2D *out, int max_out);
+int neo_pipes_collect_2d(const M7View *v, NeoBill2D *out, int max_out);
 
 void neo_items_tick(bool enabled, int frame);
 void neo_items_draw_hud(float x, float y, float px_w, float px_h);

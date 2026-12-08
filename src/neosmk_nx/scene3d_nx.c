@@ -176,7 +176,12 @@ static struct {
     float  scale_x;
     int    split_offset[2];
     int    split_lines;
+    bool   mode_2d;
 } S;
+
+void scene3d_set_2d_mode(bool on) {
+    S.mode_2d = on;
+}
 
 void scene3d_set_split_pass(int vp_x, int vp_w, float scale_x, int band_filter) {
     S.vp_x = vp_x;
@@ -442,9 +447,14 @@ void scene3d_begin(const float clip[16], const float light_dir[3]) {
     float l[3] = { light_dir[0], light_dir[1], light_dir[2] };
     float len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
     if (len > 0) { l[0] /= len; l[1] /= len; l[2] /= len; }
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
+    if (S.mode_2d) {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+    } else {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_TRUE);
+    }
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
@@ -468,7 +478,7 @@ void scene3d_draw(const Scene3DMesh *m, const float model[16], const float tint[
     static const float white[4] = { 1, 1, 1, 1 };
     const float *t = tint ? tint : white;
     glUseProgram(S.mesh_prog);
-    glDepthMask(GL_TRUE);
+    glDepthMask(S.mode_2d ? GL_FALSE : GL_TRUE);
     glUniformMatrix4fv(S.m_model, 1, GL_FALSE, model);
     glUniform4f(S.m_tint, t[0], t[1], t[2], t[3]);
     glBindVertexArray(m->vao);
@@ -483,7 +493,7 @@ void scene3d_blob_shadow(float x, float y, float radius, float alpha) {
     glUniform1f(S.b_alpha, alpha);
     glBindVertexArray(S.blob_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDepthMask(GL_TRUE);
+    glDepthMask(S.mode_2d ? GL_FALSE : GL_TRUE);
 }
 
 void scene3d_billboard(const Scene3DTex *t, const float uv0[2], const float uv1[2],
@@ -493,7 +503,7 @@ void scene3d_billboard(const Scene3DTex *t, const float uv0[2], const float uv1[
     static const float white[4] = { 1, 1, 1, 1 };
     const float *c = tint ? tint : white;
     glUseProgram(S.bill_prog);
-    glDepthMask(GL_TRUE);
+    glDepthMask(S.mode_2d ? GL_FALSE : GL_TRUE);
     glUniformMatrix4fv(S.bl_clip, 1, GL_FALSE, S.clip);
     glUniform3f(S.bl_base, x, y, z);
     glUniform4f(S.bl_rs, right[0], right[1], width, height);
@@ -590,6 +600,7 @@ void scene3d_ui_begin(const Scene3DFrame *f) {
     U.tw = (float)f->target_w;
     U.th = (float)f->target_h;
     glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);

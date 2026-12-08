@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(smk-nx VERSION 0.1.0 LANGUAGES C CXX)
+project(smk-nx VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -13,9 +13,12 @@ set(LAKESNES_DIR "${SNESRECOMP_DIR}/ext/LakeSnes/snes")
 if(NINTENDO_SWITCH)
     set(SWITCH_OPT_FLAGS
         -O3
-        -mcpu=cortex-a57+fp+simd
+        -DNDEBUG
+        -mcpu=cortex-a57+fp+simd+crc+crypto
         -mtune=cortex-a57
         -fomit-frame-pointer
+        -flto=auto
+        -ffat-lto-objects
     )
 
     if(NOT EXISTS "${NEOSMK_DIR}/CMakeLists.txt")
@@ -24,20 +27,23 @@ if(NINTENDO_SWITCH)
 
     # 1. LakeSnes hardware backend (DSP-1 + PPU widescreen/HUD/obj-sep + APU)
     add_library(lakesnes_hw STATIC
-        "${LAKESNES_DIR}/apu.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/apu_nx.c"
         "${LAKESNES_DIR}/cart.c"
-        "${LAKESNES_DIR}/cpu.c"
-        "${LAKESNES_DIR}/dma.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/cpu_nx.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/dma_nx.c"
         "${LAKESNES_DIR}/dsp.c"
         "${LAKESNES_DIR}/dsp1.c"
         "${LAKESNES_DIR}/input.c"
-        "${LAKESNES_DIR}/ppu.c"
-        "${LAKESNES_DIR}/snes.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/ppu_nx.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/snes_nx.c"
         "${LAKESNES_DIR}/snes_other.c"
-        "${LAKESNES_DIR}/spc.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/spc_nx.c"
         "${LAKESNES_DIR}/statehandler.c"
     )
-    target_include_directories(lakesnes_hw PUBLIC "${LAKESNES_DIR}")
+    target_include_directories(lakesnes_hw PUBLIC
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx"
+        "${LAKESNES_DIR}"
+    )
     target_compile_options(lakesnes_hw PRIVATE ${SWITCH_OPT_FLAGS} -w)
 
     # 2. snesrecomp + Switch EGL/GLES3/audout/libnx + QoL Menu
@@ -81,9 +87,9 @@ if(NINTENDO_SWITCH)
         "${NEOSMK_DIR}/src/neo/neo_world.c"
         "${NEOSMK_DIR}/src/neo/neo_gameplay.c"
         "${NEOSMK_DIR}/src/neo/neo_itembox.c"
-        "${NEOSMK_DIR}/src/neo/neo_track.c"
-        "${NEOSMK_DIR}/src/neo/neo_pipes.c"
-        "${NEOSMK_DIR}/src/neo/neo_karts.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/neo_track_nx.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/neo_pipes_nx.c"
+        "${CMAKE_SOURCE_DIR}/src/neosmk_nx/neo_karts_nx.c"
         "${NEOSMK_DIR}/src/neo/neo_items.c"
         "${CMAKE_SOURCE_DIR}/src/neosmk_nx/neo_overlay_nx.c"
         "${CMAKE_SOURCE_DIR}/src/neosmk_nx/neo_minimap_nx.c"
@@ -125,12 +131,13 @@ if(NINTENDO_SWITCH)
         m
     )
     target_compile_options(smk-nx PRIVATE ${SWITCH_OPT_FLAGS} -Wall -Wextra)
+    target_link_options(smk-nx PRIVATE -O3 -DNDEBUG -flto=auto -mcpu=cortex-a57+fp+simd+crc+crypto -mtune=cortex-a57)
 
     nx_generate_nacp(
         OUTPUT "${CMAKE_BINARY_DIR}/smk-nx.nacp"
         NAME "Super Mario Kart NX"
         AUTHOR "Niecks90"
-        VERSION "0.1.0"
+        VERSION "0.2.0"
     )
     nx_create_nro(smk-nx
         NACP "${CMAKE_BINARY_DIR}/smk-nx.nacp"
