@@ -192,7 +192,10 @@ int menu_overlay_get_2p_split(void) {
 
 int menu_overlay_get_control_scheme(void) {
     ensure_defaults();
-    return (int)s_cfg.controlScheme;
+    /* Unknown/older config values fall back to the default Switch preset so
+     * input_switch.c never compares against an out-of-range scheme. */
+    return s_cfg.controlScheme == SMK_CTRL_CLASSIC_SNES
+        ? (int)SMK_CTRL_CLASSIC_SNES : (int)SMK_CTRL_SWITCH_NATURAL;
 }
 
 void menu_overlay_switch_init(const char *config_path, const char *fallback_config_path,

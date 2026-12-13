@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern bool snesrecomp_is_pal(void);
 extern void recomp_input_switch_poll_ui(bool allow_qol_toggle, float fps, float frame_ms, bool no_rom_screen);
 
 /* ---- EGL / GLES 3.0 State ---- */
@@ -29,8 +30,8 @@ static bool        s_has_frame = false;
 static bool        s_no_rom_mode = false;
 
 /* ---- audout State (32040 Hz LakeSnes -> 48000 Hz Switch Stereo S16) ---- */
-#define AUDOUT_NUM_BUFS    3
-#define AUDOUT_BUF_FRAMES  800
+#define AUDOUT_NUM_BUFS    4
+#define AUDOUT_BUF_FRAMES  1024
 #define AUDOUT_BUF_BYTES   (AUDOUT_BUF_FRAMES * 2 * sizeof(int16_t))
 static bool           s_aud_ready = false;
 static AudioOutBuffer s_aud_bufs[AUDOUT_NUM_BUFS];
@@ -294,7 +295,7 @@ static bool init_audio(void) {
         s_aud_bufs[i].next = NULL;
         s_aud_bufs[i].buffer = s_aud_mem[i];
         s_aud_bufs[i].buffer_size = aligned_size;
-        s_aud_bufs[i].data_size = AUDOUT_BUF_BYTES;
+        s_aud_bufs[i].data_size = 0;
         s_aud_bufs[i].data_offset = 0;
         s_aud_queued[i] = false;
     }
@@ -415,52 +416,65 @@ void platform_queue_audio(const int16_t *samples, int sample_count) {
     for (int i = 0; i < AUDOUT_NUM_BUFS; i++) {
         if (!s_aud_queued[i]) { slot = i; break; }
     }
+
+    float vol = menu_overlay_is_active() ? 0.0f : menu_overlay_get_volume();
+    int16_t *dst = (slot >= 0) ? s_aud_mem[slot] : NULL;
+    const int32_t step_fp = (int32_t)(((int64_t)32040 << 16) / 48000);
+    /* Interpolate only positions with a next source sample available. Output
+     * positions in the last one-sample gap are carried (negative phase) into
+     * the next packet, where prev_l/prev_r interpolate across the boundary. */
+    const int32_t last_interpolable = (sample_count - 1) << 16;
+    const int32_t packet_span = sample_count << 16;
+    const int32_t vol_q8 = (vol <= 0.001f) ? 0 : (int32_t)(vol * 256.0f);
+    int32_t pos = s_resamp_pos_fp;
+    int out_frames = 0;
+
+    while (pos < last_interpolable && out_frames < AUDOUT_BUF_FRAMES) {
+        int idx;
+        int32_t base_fp;
+        if (pos >= 0) {
+            idx = pos >> 16;
+            base_fp = idx << 16;
+        } else {
+            idx = -1;
+            base_fp = -(1 << 16);
+        }
+        int32_t frac = (pos - base_fp) >> 8; /* Q8 interpolation fraction */
+        int32_t l0 = (idx < 0) ? s_prev_l : samples[idx * 2 + 0];
+        int32_t r0 = (idx < 0) ? s_prev_r : samples[idx * 2 + 1];
+        int32_t l1 = samples[(idx + 1) * 2 + 0];
+        int32_t r1 = samples[(idx + 1) * 2 + 1];
+        if (dst) {
+            if (vol_q8 == 0) {
+                dst[out_frames * 2 + 0] = 0;
+                dst[out_frames * 2 + 1] = 0;
+            } else {
+                int32_t fl = ((l0 + (((l1 - l0) * frac) >> 8)) * vol_q8) >> 8;
+                int32_t fr = ((r0 + (((r1 - r0) * frac) >> 8)) * vol_q8) >> 8;
+                if (fl > 32767) fl = 32767; else if (fl < -32768) fl = -32768;
+                if (fr > 32767) fr = 32767; else if (fr < -32768) fr = -32768;
+                dst[out_frames * 2 + 0] = (int16_t)fl;
+                dst[out_frames * 2 + 1] = (int16_t)fr;
+            }
+        }
+        out_frames++;
+        pos += step_fp;
+    }
+    s_resamp_pos_fp = pos - packet_span;
+    s_prev_l = samples[(sample_count - 1) * 2 + 0];
+    s_prev_r = samples[(sample_count - 1) * 2 + 1];
+
     if (slot < 0) {
+        /* All audout slots are busy. Keep resampler phase and previous samples
+         * moving so audio does not replay stale samples once a slot frees up. */
         u64 dt = now_ns() - t_aud0;
         s_last_audio_ns = dt;
         if (s_prof_intervals < 5) s_prof_audio_ns += dt;
         return;
     }
 
-    float vol = menu_overlay_is_active() ? 0.0f : menu_overlay_get_volume();
-    int16_t *dst = s_aud_mem[slot];
-    const int32_t step_fp = (int32_t)(((int64_t)32040 << 16) / 48000);
-    int out_frames = 0;
-
-    if (vol <= 0.001f) {
-        out_frames = (int)(((int64_t)sample_count << 16) / step_fp);
-        if (out_frames > AUDOUT_BUF_FRAMES) out_frames = AUDOUT_BUF_FRAMES;
-        memset(dst, 0, (size_t)out_frames * 4);
-        s_resamp_pos_fp = 0;
-        s_prev_l = 0;
-        s_prev_r = 0;
-    } else {
-        int32_t pos = s_resamp_pos_fp;
-        int32_t limit = sample_count << 16;
-        int32_t vol_q8 = (int32_t)(vol * 256.0f);
-        while (pos < limit && out_frames < AUDOUT_BUF_FRAMES) {
-            int idx = pos >> 16;
-            int32_t frac = (pos & 0xFFFF) >> 8; /* Q8 */
-            int32_t l0 = (idx < 0) ? s_prev_l : samples[idx * 2 + 0];
-            int32_t r0 = (idx < 0) ? s_prev_r : samples[idx * 2 + 1];
-            int32_t l1 = (idx + 1 < sample_count) ? samples[(idx + 1) * 2 + 0] : samples[(sample_count - 1) * 2 + 0];
-            int32_t r1 = (idx + 1 < sample_count) ? samples[(idx + 1) * 2 + 1] : samples[(sample_count - 1) * 2 + 1];
-            int32_t fl = ((l0 + (((l1 - l0) * frac) >> 8)) * vol_q8) >> 8;
-            int32_t fr = ((r0 + (((r1 - r0) * frac) >> 8)) * vol_q8) >> 8;
-            if (fl > 32767) fl = 32767; else if (fl < -32768) fl = -32768;
-            if (fr > 32767) fr = 32767; else if (fr < -32768) fr = -32768;
-            dst[out_frames * 2 + 0] = (int16_t)fl;
-            dst[out_frames * 2 + 1] = (int16_t)fr;
-            out_frames++;
-            pos += step_fp;
-        }
-        s_resamp_pos_fp = pos - limit;
-        s_prev_l = samples[(sample_count - 1) * 2 + 0];
-        s_prev_r = samples[(sample_count - 1) * 2 + 1];
-    }
-
     if (out_frames > 0) {
-        s_aud_bufs[slot].data_size = (u32)(out_frames * 2 * sizeof(int16_t));
+        s_aud_bufs[slot].data_size = (u32)out_frames * 4;
         if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&s_aud_bufs[slot]))) {
             s_aud_queued[slot] = true;
         }
@@ -477,7 +491,11 @@ bool platform_poll_events(void) {
 }
 
 int platform_ticks_due(void) {
-    const u64 period_ns = (u64)(1000000000.0 / SNES_TICK_HZ);
+    /* Hardware-tick limiter: NTSC 60.0988 Hz (16.639 ms), PAL 50.0070 Hz
+     * (19.997 ms). Always active, even with VSync, so a swap that does not
+     * block (mode switches, VSync off) can never run the game above 100%. */
+    const double hz = snesrecomp_is_pal() ? 50.0070 : SNES_TICK_HZ;
+    const u64 period_ns = (u64)(1000000000.0 / hz);
     if (menu_overlay_is_active()) {
         s_next_tick_ns = now_ns() + period_ns;
         u64 t0 = now_ns();
@@ -487,7 +505,7 @@ int platform_ticks_due(void) {
     }
 
     u64 t = now_ns();
-    if (!menu_overlay_get_vsync() && t < s_next_tick_ns) {
+    if (t < s_next_tick_ns) {
         u64 t0 = t;
         u64 wait = s_next_tick_ns - t;
         if (wait > 1500000ULL) svcSleepThread(wait - 750000ULL);
@@ -497,9 +515,10 @@ int platform_ticks_due(void) {
         if (s_prof_intervals < 5) s_prof_sleep_ns += now_ns() - t0;
     }
 
-    /* Cap to 1 step per rendered frame to avoid any catch-up spiral of death */
+    /* Exactly one step per call; if we fell more than a frame behind, drop the
+     * debt instead of catching up. */
     s_next_tick_ns += period_ns;
-    if (t > s_next_tick_ns + period_ns) {
+    if (t > s_next_tick_ns) {
         s_next_tick_ns = t + period_ns;
     }
     s_stat_ticks += 1;

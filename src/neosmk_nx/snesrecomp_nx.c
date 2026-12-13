@@ -11,6 +11,7 @@
 #include "ppu.h"
 #include "dma.h"
 #include "apu.h"
+#include "dsp.h"
 #include "input.h"
 
 #include <stdio.h>
@@ -41,10 +42,37 @@ uint32_t snesrecomp_state_epoch(void) { return s_state_epoch; }
 static M7View s_view;
 static uint8_t s_wide_buf[(256 + 2 * PPU_WIDE_MAX) * 8 * 239];
 
-#define SAMPLES_PER_FRAME 534
-static int16_t s_audio_buf[SAMPLES_PER_FRAME * 2];
+#define SAMPLES_PER_FRAME_NTSC 534
+#define SAMPLES_PER_FRAME_PAL  641
+#define DSP_RING_SAMPLES       0x400
+static int16_t  s_audio_buf[DSP_RING_SAMPLES * 2];
+static uint16_t s_dsp_read_pos = 0;
+static bool     s_dsp_read_valid = false;
 
 Snes *snesrecomp_get_snes(void) { return s_snes; }
+
+bool snesrecomp_is_pal(void) { return s_snes && s_snes->palTiming; }
+
+static int frame_samples(void) {
+    return snesrecomp_is_pal() ? SAMPLES_PER_FRAME_PAL : SAMPLES_PER_FRAME_NTSC;
+}
+
+static int drain_audio(void) {
+    const Dsp *dsp = s_snes->apu->dsp;
+    uint16_t wr = dsp->sampleOffset;
+    int expected = frame_samples();
+    int n = (uint16_t)(wr - s_dsp_read_pos);
+    if (!s_dsp_read_valid || n > 2 * expected || n >= DSP_RING_SAMPLES) n = expected;
+    uint16_t rd = (uint16_t)(wr - n);
+    for (int i = 0; i < n; i++) {
+        int k = (rd + i) & (DSP_RING_SAMPLES - 1);
+        s_audio_buf[i * 2 + 0] = dsp->sampleBuffer[k * 2 + 0];
+        s_audio_buf[i * 2 + 1] = dsp->sampleBuffer[k * 2 + 1];
+    }
+    s_dsp_read_pos = wr;
+    s_dsp_read_valid = true;
+    return n;
+}
 
 uint16_t snesrecomp_read_vram(uint16_t word_addr) {
     if (!s_snes || !s_snes->ppu) return 0;
@@ -658,10 +686,10 @@ void snesrecomp_end_frame(void) {
     }
     ppu_handleVblank(s_snes->ppu);
     snes_setPixels(s_snes, s_pixel_buf);
-    apu_runCycles(s_snes->apu, SAMPLES_PER_FRAME * 32);
-    snes_setSamples(s_snes, s_audio_buf, SAMPLES_PER_FRAME);
+    apu_runCycles(s_snes->apu, frame_samples() * 32);
+    int audio_n = drain_audio();
     submit_video();
-    platform_queue_audio(s_audio_buf, SAMPLES_PER_FRAME);
+    platform_queue_audio(s_audio_buf, audio_n);
 }
 
 void snesrecomp_netplay_share(void *data, int size) { (void)data; (void)size; }
@@ -708,13 +736,14 @@ void snesrecomp_realframe_end(void) {
     if (s_snes->ppu->wideExt == 0) {
         snes_setPixels(s_snes, s_pixel_buf);
     }
-    snes_setSamples(s_snes, s_audio_buf, SAMPLES_PER_FRAME);
+    int audio_n = drain_audio();
     submit_video();
-    platform_queue_audio(s_audio_buf, SAMPLES_PER_FRAME);
+    platform_queue_audio(s_audio_buf, audio_n);
 }
 
 void snesrecomp_reset(void) {
     if (s_snes) snes_reset(s_snes, true);
+    s_dsp_read_valid = false;
     s_state_epoch++;
 }
 
@@ -745,7 +774,7 @@ bool snesrecomp_load_state(const char *path) {
         free(buf);
     }
     fclose(f);
-    if (ok) s_state_epoch++;
+    if (ok) { s_dsp_read_valid = false; s_state_epoch++; }
     return ok;
 }
 

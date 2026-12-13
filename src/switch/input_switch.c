@@ -6,9 +6,10 @@
  * - Hold '-' (~450 ms) opens/closes the QoL Menu; a quick tap of '-' pulses
  *   SNES SELECT cleanly.
  * - Control schemes:
- *     Switch Natural (0): A->Gas(B), B->Brake(Y), Y->Item(A), X->Rear(X),
- *                         L/ZL->L, R/ZR->R
- *     Classic SNES   (1): A->A, B->B, X->X, Y->Y, L/ZL->L, R/ZR->R
+ *     Switch Natural (0): A->Gas(B), B->Brake(Y), X/L/ZL->Item(A),
+ *                         Y->Rear(X), R/ZR->Hop/Drift, L->unused
+ *     Classic SNES   (1): B->Gas(B), Y->Brake(Y), A/L/ZL->Item(A),
+ *                         X->Rear(X), R/ZR->Hop/Drift, L->unused
  */
 #include "snesrecomp/input.h"
 #include "snesrecomp/menu_overlay.h"
@@ -93,7 +94,8 @@ static bool pad_pressed_for_snes(int player_idx, int snes_btn, bool select_pulse
             if (player_idx == 0) return select_pulse;
             return (k & HidNpadButton_Minus) != 0;
         case SNES_BTN_IDX_L:
-            return (k & (HidNpadButton_L | HidNpadButton_ZL)) != 0;
+            /* L/ZL is the second, face-adjacent Use Item input in both presets. */
+            return false;
         case SNES_BTN_IDX_R:
             return (k & (HidNpadButton_R | HidNpadButton_ZR)) != 0;
         case SNES_BTN_IDX_B:
@@ -103,10 +105,12 @@ static bool pad_pressed_for_snes(int player_idx, int snes_btn, bool select_pulse
             if (scheme == 0) return (k & HidNpadButton_B) != 0; /* Switch Natural: B = Brake */
             return (k & HidNpadButton_Y) != 0;                  /* Classic SNES: Y = Brake */
         case SNES_BTN_IDX_A:
-            if (scheme == 0) return (k & HidNpadButton_Y) != 0; /* Switch Natural: Y = Use Item */
-            return (k & HidNpadButton_A) != 0;                  /* Classic SNES: A = Use Item */
+            if (scheme == 0)
+                return (k & (HidNpadButton_X | HidNpadButton_L | HidNpadButton_ZL)) != 0;
+            return (k & (HidNpadButton_A | HidNpadButton_L | HidNpadButton_ZL)) != 0;
         case SNES_BTN_IDX_X:
-            return (k & HidNpadButton_X) != 0;
+            if (scheme == 0) return (k & HidNpadButton_Y) != 0; /* Switch Natural: Y = Rear View */
+            return (k & HidNpadButton_X) != 0;                  /* Classic SNES: X = Rear View */
         default:
             return false;
     }

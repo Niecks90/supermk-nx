@@ -56,9 +56,9 @@ Supports 2 local players (`Pad 1` + `Pad 2`: Handheld mode, Pro Controller, or J
 | Steer / Menu Navigation | D-Pad / Left Stick | D-Pad / Left Stick |
 | Accelerate / Confirm | **A** | **B** |
 | Brake / Reverse / Cancel | **B** | **Y** |
-| Use Item | **Y** | **A** |
-| Rear-View / HUD | **X** | **X** |
-| Hop / Power-Slide | **R / ZR** or **L / ZL** | **R / ZR** or **L / ZL** |
+| Use Item | **X** or **L / ZL** | **A** or **L / ZL** |
+| Rear-View / HUD | **Y** | **X** |
+| Hop / Power-Slide | **R / ZR** | **R / ZR** |
 | Start / Pause | **+** | **+** |
 | SNES `SELECT` | Quick Tap **-** | Quick Tap **-** |
 | **Open / Close QoL Menu** | **Hold - (~450 ms)** | **Hold - (~450 ms)** |

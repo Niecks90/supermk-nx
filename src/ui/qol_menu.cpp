@@ -397,7 +397,9 @@ static void format_fixed_row(int fixedId, const QolMenuState *m, const SmkAppCon
             break;
         case FIXED_CONTROLS:
             std::snprintf(outVal, outValSz, "%s",
-                          cfg->controlScheme == SMK_CTRL_SWITCH_NATURAL ? "Switch Natural" : "Classic SNES");
+                          cfg->controlScheme == SMK_CTRL_SWITCH_NATURAL
+                              ? "Switch: A=Accel, X=Item"
+                              : "SNES: B=Accel, A=Item");
             break;
         case FIXED_STATE_SLOT:
             std::snprintf(outVal, outValSz, "Slot %d (%s)", m->stateSlot,
