@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(smk-nx VERSION 0.2.0 LANGUAGES C CXX)
+project(smk-nx VERSION 0.2.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -137,7 +137,7 @@ if(NINTENDO_SWITCH)
         OUTPUT "${CMAKE_BINARY_DIR}/smk-nx.nacp"
         NAME "Super Mario Kart NX"
         AUTHOR "Niecks90"
-        VERSION "0.2.0"
+        VERSION "0.2.1"
     )
     nx_create_nro(smk-nx
         NACP "${CMAKE_BINARY_DIR}/smk-nx.nacp"

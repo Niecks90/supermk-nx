@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-12-13
+
+### Fixed
+- **Audio resampling & NTSC/PAL pacing:** Implemented cross-packet linear interpolation (`32040 Hz` LakeSnes DSP to `48000 Hz` Switch `audout`) with dynamic DSP ring draining (`drain_audio`) and exact hardware tick limiting (`60.0988 Hz` NTSC / `50.0070 Hz` PAL), fixing audio clicks, pitch drift, and fast-forward speed issues.
+- **Controller mapping & config safety:** Added `Switch Natural` (`A` = Accelerate, `B` = Brake, `X/L/ZL` = Use Item, `Y` = Rear View, `R/ZR` = Hop/Drift) and `Classic SNES` presets with safe fallback handling for older config files.
+- **Rendering stability:** Restored clean PPU/GLES3 baseline on Horizon OS and Ryujinx, resolving boot black screens and sprite clipping regressions.
+
 All notable changes to this project will be documented in this file.
 ## [0.2.0] - 2026-12-08
 ### Added
